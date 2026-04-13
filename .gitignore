@@ -1,0 +1,146 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# =========================
+# Virtual environments
+# =========================
+.venv/
+venv/
+env/
+ENV/
+
+# =========================
+# IDE / Editor
+# =========================
+.idea/
+.vscode/
+*.iml
+
+# =========================
+# OS files
+# =========================
+.DS_Store
+Thumbs.db
+
+# =========================
+# Logs
+# =========================
+*.log
+logs/
+*.out
+*.err
+
+# =========================
+# Environment / secrets
+# =========================
+.env
+.env.*
+!.env.example
+
+# Keys / certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# =========================
+# Python packaging / build
+# =========================
+build/
+dist/
+.eggs/
+*.egg-info/
+*.egg
+
+# =========================
+# Test / cache / coverage
+# =========================
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# =========================
+# Jupyter
+# =========================
+.ipynb_checkpoints/
+
+# =========================
+# Local databases
+# =========================
+*.db
+*.sqlite
+*.sqlite3
+
+# =========================
+# Temporary files
+# =========================
+tmp/
+temp/
+*.tmp
+
+# =========================
+# Uploaded files / generated data
+# =========================
+uploads/
+storage/
+data/
+cache/
+parsed/
+output/
+outputs/
+
+# =========================
+# Model / embedding / vector data
+# =========================
+models/
+checkpoints/
+hf_cache/
+transformers_cache/
+sentence_transformers/
+faiss_index/
+faiss_store/
+milvus_data/
+chroma_db/
+chroma/
+vector_store/
+vectorstores/
+
+# =========================
+# Application-specific local files
+# =========================
+*.pid
+*.seed
+
+# =========================
+# Docker overrides / local compose files
+# =========================
+docker-compose.override.yml
+
+# =========================
+# Node frontend artifacts
+# =========================
+node_modules/
+.next/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-lock.yaml
+
+# =========================
+# Common exported docs / archives
+# =========================
+*.zip
+*.tar.gz
