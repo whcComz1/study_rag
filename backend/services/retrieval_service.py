@@ -4,7 +4,7 @@
 """
 
 from __future__ import annotations
-
+from backend.services.reranker_service import RerankerService
 import re
 from typing import Any
 
@@ -17,46 +17,59 @@ from backend.services.bm25_service import BM25Service
 
 class RetrievalService:
     def __init__(self) -> None:
+        self.reranker_service = RerankerService()
         self.embedding_service = EmbeddingService()
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
         self.bm25_service = BM25Service()
 
     def retrieve(
-        self,
-        question: str,
-        top_k: int = TOP_K,
-        dense_weight: float = 0.7,
-        bm25_weight: float = 0.3,
+            self,
+            question: str,
+            top_k: int = TOP_K,
     ) -> tuple[list[dict], list[dict]]:
         """
-        双路检索：
-        1. Dense 检索（Milvus）
-        2. BM25 检索（本地稀疏）
-        3. 分数归一化后加权融合
-        4. 回父块
-        5. 去重压缩
+        检索流程：
+        1. Dense 检索
+        2. BM25 检索
+        3. RRF 融合
+        4. reranker 精排
+        5. 回父块
+        6. 去重压缩
         """
         dense_hits = self._dense_search(question, top_k=top_k)
         sparse_hits = self._bm25_search(question, top_k=top_k)
 
-        fused_hits = self._fuse_dense_bm25(
+        # 先召回更多候选给 reranker
+        fused_hits = self._fuse_dense_bm25_rrf(
             dense_hits=dense_hits,
             sparse_hits=sparse_hits,
-            dense_weight=dense_weight,
-            bm25_weight=bm25_weight,
+            top_k=max(top_k * 3, 10),
+            rrf_k=60,
+        )
+
+        # reranker 精排，保留最终 top_k
+        reranked_hits = self.reranker_service.rerank(
+            query=question,
+            candidates=fused_hits,
             top_k=top_k,
         )
 
-        pg_chunk_ids = [hit["pg_chunk_id"] for hit in fused_hits]
+        # 明确标记：retrieved_hits 返回顺序就是 reranker 后顺序
+        for idx, hit in enumerate(reranked_hits, start=1):
+            hit["final_rank"] = idx
+            hit["final_rank_source"] = "reranker"
+
+        pg_chunk_ids = [hit["pg_chunk_id"] for hit in reranked_hits]
         leaf_rows = self.postgres_service.fetch_chunks_with_parents_by_ids(pg_chunk_ids)
 
-        merged_context_units = self._merge_to_parent_context(fused_hits, leaf_rows)
+        merged_context_units = self._merge_to_parent_context(reranked_hits, leaf_rows)
         deduped_context_units = self._deduplicate_and_rank_context_units(
             question=question,
             context_units=merged_context_units,
         )
-        return fused_hits, deduped_context_units
+
+        return reranked_hits, deduped_context_units
 
     def _dense_search(self, question: str, top_k: int) -> list[dict]:
         query_vector = self.embedding_service.embed_query(question)
@@ -68,87 +81,110 @@ class RetrievalService:
     def _bm25_search(self, question: str, top_k: int) -> list[dict]:
         return self.bm25_service.search(question, top_k=top_k)
 
-    def _fuse_dense_bm25(
-        self,
-        dense_hits: list[dict],
-        sparse_hits: list[dict],
-        dense_weight: float,
-        bm25_weight: float,
-        top_k: int,
+    def _fuse_dense_bm25_rrf(
+            self,
+            dense_hits: list[dict],
+            sparse_hits: list[dict],
+            top_k: int,
+            rrf_k: int = 60,
     ) -> list[dict]:
         """
-        简单加权融合：
-        1. 分别归一化 dense / bm25 分数
-        2. 按 pg_chunk_id 聚合
-        3. 计算 fused_score
-        """
-        dense_norm = self._normalize_scores(dense_hits)
-        sparse_norm = self._normalize_scores(sparse_hits)
+        使用 RRF (Reciprocal Rank Fusion) 融合 Dense 和 BM25 结果。
 
+        RRF 公式：
+            score = sum(1 / (rrf_k + rank))
+
+        说明：
+        - rank 从 1 开始
+        - 不直接使用原始检索分数
+        - 只使用每个检索器中的相对排名
+        - 更适合融合不同分布的检索器（如 dense / bm25）
+
+        Args:
+            dense_hits: Dense 检索结果
+            sparse_hits: BM25 检索结果
+            top_k: 最终返回数量
+            rrf_k: RRF 平滑参数，常用 60
+
+        Returns:
+            融合后的 top_k 结果
+        """
         fused: dict[int, dict[str, Any]] = {}
 
-        for hit in dense_norm:
+        # 1. 处理 dense 排名
+        for rank, hit in enumerate(dense_hits, start=1):
             pg_chunk_id = int(hit["pg_chunk_id"])
+            rrf_score = 1.0 / (rrf_k + rank)
+
             if pg_chunk_id not in fused:
                 fused[pg_chunk_id] = dict(hit)
-                fused[pg_chunk_id]["dense_score"] = hit["norm_score"]
-                fused[pg_chunk_id]["bm25_score"] = 0.0
+                fused[pg_chunk_id]["dense_rank"] = rank
+                fused[pg_chunk_id]["bm25_rank"] = None
+                fused[pg_chunk_id]["dense_rrf"] = rrf_score
+                fused[pg_chunk_id]["bm25_rrf"] = 0.0
             else:
-                fused[pg_chunk_id]["dense_score"] = max(
-                    fused[pg_chunk_id]["dense_score"],
-                    hit["norm_score"],
-                )
+                fused[pg_chunk_id]["dense_rank"] = rank
+                fused[pg_chunk_id]["dense_rrf"] = rrf_score
 
-        for hit in sparse_norm:
+        # 2. 处理 bm25 排名
+        for rank, hit in enumerate(sparse_hits, start=1):
             pg_chunk_id = int(hit["pg_chunk_id"])
+            rrf_score = 1.0 / (rrf_k + rank)
+
             if pg_chunk_id not in fused:
                 fused[pg_chunk_id] = dict(hit)
-                fused[pg_chunk_id]["dense_score"] = 0.0
-                fused[pg_chunk_id]["bm25_score"] = hit["norm_score"]
+                fused[pg_chunk_id]["dense_rank"] = None
+                fused[pg_chunk_id]["bm25_rank"] = rank
+                fused[pg_chunk_id]["dense_rrf"] = 0.0
+                fused[pg_chunk_id]["bm25_rrf"] = rrf_score
             else:
-                fused[pg_chunk_id]["bm25_score"] = max(
-                    fused[pg_chunk_id]["bm25_score"],
-                    hit["norm_score"],
-                )
+                fused[pg_chunk_id]["bm25_rank"] = rank
+                fused[pg_chunk_id]["bm25_rrf"] = rrf_score
 
+        # 3. 计算最终 RRF 分数
         fused_hits = []
         for _, item in fused.items():
-            fused_score = (
-                dense_weight * item.get("dense_score", 0.0)
-                + bm25_weight * item.get("bm25_score", 0.0)
-            )
-            item["score"] = fused_score
-            item["fused_score"] = fused_score
+            final_rrf = item.get("dense_rrf", 0.0) + item.get("bm25_rrf", 0.0)
+            item["score"] = final_rrf
+            item["fused_score"] = final_rrf
+            item["fusion_method"] = "rrf"
             fused_hits.append(item)
 
+        # 4. 按最终 RRF 分数排序
         fused_hits.sort(key=lambda x: x["score"], reverse=True)
+
+        # 给 RRF 阶段结果加排序字段
+        for idx, item in enumerate(fused_hits, start=1):
+            item["rrf_rank"] = idx
+
         return fused_hits[:top_k]
 
-    @staticmethod
-    def _normalize_scores(hits: list[dict]) -> list[dict]:
-        """
-        Min-Max 归一化到 [0, 1]
-        """
-        if not hits:
-            return []
-
-        scores = [float(hit["score"]) for hit in hits]
-        min_score = min(scores)
-        max_score = max(scores)
-
-        normalized = []
-        for hit in hits:
-            score = float(hit["score"])
-            if max_score == min_score:
-                norm_score = 1.0
-            else:
-                norm_score = (score - min_score) / (max_score - min_score)
-
-            item = dict(hit)
-            item["norm_score"] = norm_score
-            normalized.append(item)
-
-        return normalized
+    # rrf中用不到
+    # @staticmethod
+    # def _normalize_scores(hits: list[dict]) -> list[dict]:
+    #     """
+    #     Min-Max 归一化到 [0, 1]
+    #     """
+    #     if not hits:
+    #         return []
+    #
+    #     scores = [float(hit["score"]) for hit in hits]
+    #     min_score = min(scores)
+    #     max_score = max(scores)
+    #
+    #     normalized = []
+    #     for hit in hits:
+    #         score = float(hit["score"])
+    #         if max_score == min_score:
+    #             norm_score = 1.0
+    #         else:
+    #             norm_score = (score - min_score) / (max_score - min_score)
+    #
+    #         item = dict(hit)
+    #         item["norm_score"] = norm_score
+    #         normalized.append(item)
+    #
+    #     return normalized
 
     def _merge_to_parent_context(self, hits: list[dict], leaf_rows: list[dict]) -> list[dict]:
         hit_map = {hit["pg_chunk_id"]: hit for hit in hits}

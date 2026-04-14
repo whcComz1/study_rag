@@ -24,6 +24,7 @@ class EmbeddingService:
         self.model = SentenceTransformer(
             EMBEDDING_MODEL_NAME,
             device=EMBEDDING_DEVICE,
+            local_files_only=True,
         )
         self.normalize_embeddings = NORMALIZE_EMBEDDINGS  # 是否归一化向量
 

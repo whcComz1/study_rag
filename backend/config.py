@@ -41,6 +41,9 @@ EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "BAAI/bge-m3")  # 模�
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")  # 运行设备（cpu/cuda）
 NORMALIZE_EMBEDDINGS = os.getenv("NORMALIZE_EMBEDDINGS", "true").lower() == "true"  # 是否归一化
 
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
 # ================================
 # PostgreSQL 关系数据库配置
 # ================================
@@ -71,4 +74,3 @@ RAW_DIR = DATA_DIR / "raw"  # 原始文件目录
 
 # 确保目录存在
 RAW_DIR.mkdir(parents=True, exist_ok=True)
-

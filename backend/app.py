@@ -4,6 +4,15 @@ FastAPI 应用入口
 """
 from __future__ import annotations
 
+import os
+# 必须放在导入 sentence_transformers / transformers / backend.api.* 之前
+os.environ["HF_HOME"] = r"D:\hf_cache"
+os.environ["TRANSFORMERS_CACHE"] = r"D:\hf_cache\transformers"
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = r"D:\hf_cache\sentence_transformers"
+
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
 from fastapi import FastAPI
 # 这里管理路由接口，以后想用就必须在这里导入
 from backend.api.chat import router as chat_router  # 问答接口路由
