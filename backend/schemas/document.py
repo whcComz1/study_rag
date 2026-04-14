@@ -8,7 +8,7 @@ class DocumentItem(BaseModel):
     id: int
     filename: str
     source_type: str
-    category: str | None = None
+    category: str | None = None  # str或者是None，不填默认是None
     title: str | None = None
     file_path: str
     created_at: datetime | None = None

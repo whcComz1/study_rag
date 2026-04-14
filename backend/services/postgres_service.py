@@ -129,6 +129,7 @@ class PostgresService:
         """
         conn = self.get_connection()
         try:
+            # 让数据库查询结果，直接变成【字段名：值】的字典
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql)
                 rows = cur.fetchall()
@@ -894,6 +895,45 @@ class PostgresService:
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql, (session_id,))
+                rows = cur.fetchall()
+                return [dict(row) for row in rows]
+        finally:
+            conn.close()
+            
+    def fetch_all_leaf_chunks_for_bm25(self) -> list[dict[str, Any]]:
+        """
+        取全部叶子块，供 BM25 建索引使用
+        """
+        sql = """
+        SELECT
+            c.id AS chunk_id,
+            c.doc_id,
+            c.chunk_index,
+            c.level,
+            c.parent_chunk_id,
+            c.is_leaf,
+            c.section_title,
+            c.page_no,
+            c.text,
+            c.text_preview,
+            c.token_count,
+            c.metadata,
+            c.milvus_chunk_id,
+
+            d.filename,
+            d.title,
+            d.source_type,
+            d.category,
+            d.file_path
+        FROM chunks c
+        JOIN documents d ON c.doc_id = d.id
+        WHERE c.is_leaf = TRUE
+        ORDER BY c.id;
+        """
+        conn = self.get_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(sql)
                 rows = cur.fetchall()
                 return [dict(row) for row in rows]
         finally:

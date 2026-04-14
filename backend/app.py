@@ -5,6 +5,7 @@ FastAPI 应用入口
 from __future__ import annotations
 
 from fastapi import FastAPI
+# 这里管理路由接口，以后想用就必须在这里导入
 from backend.api.chat import router as chat_router  # 问答接口路由
 from backend.api.ingest import router as ingest_router  # 数据入库接口路由
 from backend.api.health import router as health_router  # 健康检查接口路由
@@ -17,7 +18,7 @@ app = FastAPI(
     description="LangGraph + Milvus + PostgreSQL based personal study RAG system",
 )
 
-# 注册路由模块
+# 注册路由模块 tag是给给接口分组用的 专门给 API 文档界面看的
 app.include_router(chat_router, prefix="/api/chat", tags=["chat"])  # /api/chat/*
 app.include_router(ingest_router, prefix="/api/ingest", tags=["ingest"])  # /api/ingest/*
 app.include_router(health_router, prefix="/api/health", tags=["health"])  # /api/health/*

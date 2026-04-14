@@ -6,18 +6,17 @@
 3. 写入 PostgreSQL
 4. 叶子块写入 Milvus
 5. 回填父子关系和 Milvus 映射
+6. 刷新 BM25 索引
 """
 
 from __future__ import annotations
-
-from pathlib import Path
-from typing import Any
 
 from backend.chunking.markdown_hierarchical_chunker import MarkdownHierarchicalChunker
 from backend.parsers.parser_router import ParserRouter
 from backend.services.embedding_service import EmbeddingService
 from backend.services.milvus_service import MilvusService
 from backend.services.postgres_service import PostgresService
+from backend.services.bm25_service import BM25Service
 
 
 class IngestService:
@@ -30,8 +29,8 @@ class IngestService:
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
         self.parser_router = ParserRouter()
+        self.bm25_service = BM25Service()
 
-        # SuperMew Lite 风格的 Markdown 分层切块器
         self.chunker = MarkdownHierarchicalChunker(
             l2_max_size=1200,
             l3_max_size=400,
@@ -41,9 +40,6 @@ class IngestService:
     def ingest_pending_chunks(self, limit: int = 100) -> int:
         """
         给已经在 PostgreSQL 中、但尚未写入 Milvus 的叶子块补录向量
-
-        Returns:
-            实际写入 Milvus 的叶子块数量
         """
         rows = self.postgres_service.fetch_pending_chunks(limit=limit)
         if not rows:
@@ -60,6 +56,10 @@ class IngestService:
             mappings.append((int(milvus_id), int(row["chunk_id"])))
 
         self.postgres_service.update_milvus_chunk_ids(mappings)
+
+        # 补录完成后刷新 BM25 索引
+        self.bm25_service.refresh_index()
+
         return len(rows)
 
     def ingest_uploaded_markdown(
@@ -70,16 +70,6 @@ class IngestService:
     ) -> tuple[int, int]:
         """
         上传 Markdown 后执行完整入库流程
-
-        流程：
-        1. 解析 Markdown
-        2. 分层 chunk（L1/L2/L3）
-        3. 插入 documents
-        4. 插入 chunks（先不回填 parent_chunk_id / milvus_chunk_id）
-        5. 回填 parent_chunk_id
-        6. 只取 leaf chunks 写入 Milvus
-        7. 回填 milvus_chunk_id
-        8. 更新 documents 的 chunk_count / leaf_chunk_count
 
         Returns:
             (doc_id, leaf_chunk_count)
@@ -103,7 +93,6 @@ class IngestService:
         )
 
         # 3. 分层切块
-        # 当前 Markdown parser 一般只有一页
         all_hierarchical_chunks = []
         for page in parsed["pages"]:
             page_no = page["page_no"]
@@ -111,7 +100,6 @@ class IngestService:
 
             chunks = self.chunker.split(page_text)
 
-            # 强制覆盖 page_no，保证字段一致
             for chunk in chunks:
                 chunk.page_no = page_no
 
@@ -123,7 +111,6 @@ class IngestService:
             text_preview = (chunk.text or "")[:1000]
             token_count = self._rough_token_count(chunk.text)
 
-            # 注意这里字段顺序必须和 PostgresService.insert_chunks() 一致
             chunks_to_insert.append(
                 (
                     doc_id,                  # doc_id
@@ -140,12 +127,13 @@ class IngestService:
                     token_count,             # token_count
                     {
                         "source_type": "md",
+                        "block_type": "text",
                     },                       # metadata
                     None,                    # milvus_chunk_id，后面回填
                 )
             )
 
-        inserted_ids = self.postgres_service.insert_chunks(chunks_to_insert)
+        self.postgres_service.insert_chunks(chunks_to_insert)
 
         # 5. 回填 parent_chunk_id
         inserted_rows = self.postgres_service.fetch_chunks_by_doc_id(doc_id)
@@ -168,8 +156,7 @@ class IngestService:
         leaf_rows = self.postgres_service.fetch_leaf_chunks_by_doc_id(doc_id)
 
         if leaf_rows:
-            # 为了让 Milvus 拿到 filename / file_path / title 等字段，
-            # 重新用 fetch_chunks_by_ids 回表一次，拿到 documents 联表信息
+            # 回表拿 documents 联表字段，供 Milvus metadata 使用
             leaf_chunk_ids = [row["chunk_id"] for row in leaf_rows]
             leaf_row_map = self.postgres_service.fetch_chunks_by_ids(leaf_chunk_ids)
             leaf_rows_for_milvus = list(leaf_row_map.values())
@@ -202,13 +189,15 @@ class IngestService:
             leaf_chunk_count=leaf_chunk_count,
         )
 
+        # 8. 刷新 BM25 索引
+        self.bm25_service.refresh_index()
+
         return doc_id, leaf_chunk_count
 
     @staticmethod
     def _rough_token_count(text: str | None) -> int:
         """
         粗略 token 估算
-        这里只做一个轻量统计，后面需要更精确时可替换成 tokenizer
         """
         if not text:
             return 0

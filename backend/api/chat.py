@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from backend.graph.rag_graph import rag_graph  # LangGraph RAG 工作流
+# 导入自己写的 RAG 智能工作流（用来生成答案）
+from backend.graph.rag_graph import rag_graph
+
 from backend.schemas.chat import ChatRequest, ChatResponse  # 请求/响应数据模型
 
 router = APIRouter()
@@ -23,6 +25,7 @@ def ask_question(req: ChatRequest):
     Returns:
         包含答案、上下文和检索结果的响应对象
     """
+    # strip()去除头尾空格
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")

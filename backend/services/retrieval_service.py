@@ -1,72 +1,156 @@
 """
 检索服务
-实现向量检索后的上下文构建、去重和重排序逻辑
+实现 Dense + BM25 双路检索、融合、父块回溯和上下文构建
 """
+
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from backend.config import TOP_K
 from backend.services.embedding_service import EmbeddingService
 from backend.services.milvus_service import MilvusService
 from backend.services.postgres_service import PostgresService
+from backend.services.bm25_service import BM25Service
 
 
 class RetrievalService:
-    """
-    检索服务类
-    负责向量检索后的上下文构建、去重、重排序和格式化
-    """
     def __init__(self) -> None:
         self.embedding_service = EmbeddingService()
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
+        self.bm25_service = BM25Service()
 
-    def retrieve(self, question: str, top_k: int = TOP_K) -> tuple[list[dict], list[dict]]:
+    def retrieve(
+        self,
+        question: str,
+        top_k: int = TOP_K,
+        dense_weight: float = 0.7,
+        bm25_weight: float = 0.3,
+    ) -> tuple[list[dict], list[dict]]:
         """
-        完整的检索流程：向量检索 → 获取上下文 → 去重排序
-        
-        Args:
-            question: 用户问题
-            top_k: 检索的向量数量
-            
-        Returns:
-            (hits, deduped_context_units) 原始检索结果和去重后的上下文单元
+        双路检索：
+        1. Dense 检索（Milvus）
+        2. BM25 检索（本地稀疏）
+        3. 分数归一化后加权融合
+        4. 回父块
+        5. 去重压缩
         """
-        # 1. 将问题转为向量
-        query_vector = self.embedding_service.embed_query(question)
-        
-        # 2. 在 Milvus 中检索相似向量
-        hits = self.milvus_service.search(query_vector=query_vector, top_k=top_k)
+        dense_hits = self._dense_search(question, top_k=top_k)
+        sparse_hits = self._bm25_search(question, top_k=top_k)
 
-        # 3. 从 PostgreSQL 获取完整文本（包含父子层级信息）
-        pg_chunk_ids = [hit["pg_chunk_id"] for hit in hits]
+        fused_hits = self._fuse_dense_bm25(
+            dense_hits=dense_hits,
+            sparse_hits=sparse_hits,
+            dense_weight=dense_weight,
+            bm25_weight=bm25_weight,
+            top_k=top_k,
+        )
+
+        pg_chunk_ids = [hit["pg_chunk_id"] for hit in fused_hits]
         leaf_rows = self.postgres_service.fetch_chunks_with_parents_by_ids(pg_chunk_ids)
 
-        # 4. 合并到父级上下文（优先使用 L2 层级）
-        merged_context_units = self._merge_to_parent_context(hits, leaf_rows)
-        
-        # 5. 去重和重排序
+        merged_context_units = self._merge_to_parent_context(fused_hits, leaf_rows)
         deduped_context_units = self._deduplicate_and_rank_context_units(
             question=question,
             context_units=merged_context_units,
         )
-        return hits, deduped_context_units
+        return fused_hits, deduped_context_units
+
+    def _dense_search(self, question: str, top_k: int) -> list[dict]:
+        query_vector = self.embedding_service.embed_query(question)
+        hits = self.milvus_service.search(query_vector=query_vector, top_k=top_k)
+        for hit in hits:
+            hit["source"] = "dense"
+        return hits
+
+    def _bm25_search(self, question: str, top_k: int) -> list[dict]:
+        return self.bm25_service.search(question, top_k=top_k)
+
+    def _fuse_dense_bm25(
+        self,
+        dense_hits: list[dict],
+        sparse_hits: list[dict],
+        dense_weight: float,
+        bm25_weight: float,
+        top_k: int,
+    ) -> list[dict]:
+        """
+        简单加权融合：
+        1. 分别归一化 dense / bm25 分数
+        2. 按 pg_chunk_id 聚合
+        3. 计算 fused_score
+        """
+        dense_norm = self._normalize_scores(dense_hits)
+        sparse_norm = self._normalize_scores(sparse_hits)
+
+        fused: dict[int, dict[str, Any]] = {}
+
+        for hit in dense_norm:
+            pg_chunk_id = int(hit["pg_chunk_id"])
+            if pg_chunk_id not in fused:
+                fused[pg_chunk_id] = dict(hit)
+                fused[pg_chunk_id]["dense_score"] = hit["norm_score"]
+                fused[pg_chunk_id]["bm25_score"] = 0.0
+            else:
+                fused[pg_chunk_id]["dense_score"] = max(
+                    fused[pg_chunk_id]["dense_score"],
+                    hit["norm_score"],
+                )
+
+        for hit in sparse_norm:
+            pg_chunk_id = int(hit["pg_chunk_id"])
+            if pg_chunk_id not in fused:
+                fused[pg_chunk_id] = dict(hit)
+                fused[pg_chunk_id]["dense_score"] = 0.0
+                fused[pg_chunk_id]["bm25_score"] = hit["norm_score"]
+            else:
+                fused[pg_chunk_id]["bm25_score"] = max(
+                    fused[pg_chunk_id]["bm25_score"],
+                    hit["norm_score"],
+                )
+
+        fused_hits = []
+        for _, item in fused.items():
+            fused_score = (
+                dense_weight * item.get("dense_score", 0.0)
+                + bm25_weight * item.get("bm25_score", 0.0)
+            )
+            item["score"] = fused_score
+            item["fused_score"] = fused_score
+            fused_hits.append(item)
+
+        fused_hits.sort(key=lambda x: x["score"], reverse=True)
+        return fused_hits[:top_k]
+
+    @staticmethod
+    def _normalize_scores(hits: list[dict]) -> list[dict]:
+        """
+        Min-Max 归一化到 [0, 1]
+        """
+        if not hits:
+            return []
+
+        scores = [float(hit["score"]) for hit in hits]
+        min_score = min(scores)
+        max_score = max(scores)
+
+        normalized = []
+        for hit in hits:
+            score = float(hit["score"])
+            if max_score == min_score:
+                norm_score = 1.0
+            else:
+                norm_score = (score - min_score) / (max_score - min_score)
+
+            item = dict(hit)
+            item["norm_score"] = norm_score
+            normalized.append(item)
+
+        return normalized
 
     def _merge_to_parent_context(self, hits: list[dict], leaf_rows: list[dict]) -> list[dict]:
-        """
-        将叶子节点的检索结果合并到父级上下文
-        
-        优先级：L2 parent > L1 grandparent > leaf itself
-        这样可以提供更完整的上下文，而不是零散的片段
-        
-        Args:
-            hits: Milvus 检索结果
-            leaf_rows: 从 PostgreSQL 获取的叶子分块数据
-            
-        Returns:
-            合并后的上下文单元列表
-        """
         hit_map = {hit["pg_chunk_id"]: hit for hit in hits}
         merged = {}
 
@@ -76,7 +160,6 @@ class RetrievalService:
             if not hit:
                 continue
 
-            # 优先级：L2 parent > L1 grandparent > leaf
             if row.get("parent_id"):
                 chosen_id = int(row["parent_id"])
                 chosen_level = int(row["parent_level"])
@@ -96,7 +179,6 @@ class RetrievalService:
                 chosen_section = row["section_title"]
                 relation = "self"
 
-            # 如果该上下文单元已存在，则累加匹配信息
             if chosen_id not in merged:
                 merged[chosen_id] = {
                     "context_chunk_id": chosen_id,
@@ -107,13 +189,12 @@ class RetrievalService:
                     "title": row["title"],
                     "category": row["category"],
                     "page_no": row["page_no"],
-                    "relation": relation,  # 匹配方式：parent/grandparent/self
+                    "relation": relation,
                     "matched_leaf_ids": [leaf_id],
                     "scores": [float(hit["score"])],
                     "best_score": float(hit["score"]),
                 }
             else:
-                # 累加匹配信息
                 merged[chosen_id]["matched_leaf_ids"].append(leaf_id)
                 merged[chosen_id]["scores"].append(float(hit["score"]))
                 merged[chosen_id]["best_score"] = max(
@@ -121,30 +202,14 @@ class RetrievalService:
                     float(hit["score"]),
                 )
 
-        # 按最佳分数降序排序
         merged_list = list(merged.values())
         merged_list.sort(key=lambda x: x["best_score"], reverse=True)
         return merged_list
 
     def _deduplicate_and_rank_context_units(self, question: str, context_units: list[dict]) -> list[dict]:
-        """
-        进一步去重和排序：
-        1. 同 section 去重（只保留最优的一个）
-        2. 对表格块/命令块降权
-        3. 对定义性段落加权
-        4. 最终只保留前 2 个最优父块，避免 context 太长
-        
-        Args:
-            question: 用户问题
-            context_units: 上下文单元列表
-            
-        Returns:
-            去重排序后的前 2 个上下文单元
-        """
         if not context_units:
             return []
 
-        # 先按 section 分组，只保留每个 section 里最优的一个
         best_by_section: dict[str, dict] = {}
 
         for unit in context_units:
@@ -158,34 +223,15 @@ class RetrievalService:
                 if score > best_by_section[section_key]["rerank_score"]:
                     best_by_section[section_key] = unit
 
-        # 再整体排序
         deduped = list(best_by_section.values())
         deduped.sort(key=lambda x: x["rerank_score"], reverse=True)
-
-        # 最多保留前 2 个，避免 context 太杂
         return deduped[:2]
 
     def _score_context_unit(self, question: str, unit: dict) -> float:
-        """
-        轻量级启发式重排序算法：
-        - 基础分来自 best_score（向量相似度）
-        - 定义性段落加分
-        - 纯表格/命令块降分
-        - 问题关键词命中加分
-        
-        Args:
-            question: 用户问题
-            unit: 上下文单元
-            
-        Returns:
-            重排序后的分数
-        """
         text = unit["text"] or ""
         base_score = float(unit["best_score"])
-
         bonus = 0.0
 
-        # 1. 定义性段落加分（包含"是什么"、"是指"等关键词）
         definition_patterns = [
             r"是什么",
             r"是一个",
@@ -198,47 +244,30 @@ class RetrievalService:
         if any(re.search(p, text) for p in definition_patterns):
             bonus += 0.08
 
-        # 2. 含明显标题加分（以 # 开头）
         if text.strip().startswith("#"):
             bonus += 0.05
 
-        # 3. 纯表格块降分
         if self._looks_like_table(text):
             bonus -= 0.10
 
-        # 4. 纯命令/代码块降分
         if self._looks_like_code_or_command(text):
             bonus -= 0.08
 
-        # 5. 问题关键词命中加分
         for kw in self._extract_keywords(question):
             if kw and kw in text:
                 bonus += 0.03
 
-        # 6. 叶子命中数多一点点加分
         bonus += min(len(unit["matched_leaf_ids"]) * 0.01, 0.03)
 
         return base_score + bonus
 
     @staticmethod
     def _extract_keywords(question: str) -> list[str]:
-        """
-        轻量级关键词提取（按标点符号和空格分割）
-        
-        Args:
-            question: 用户问题
-            
-        Returns:
-            关键词列表（长度 >= 2 的词）
-        """
         candidates = re.split(r"[，。！？、\s]+", question)
         return [c.strip() for c in candidates if len(c.strip()) >= 2]
 
     @staticmethod
     def _looks_like_table(text: str) -> bool:
-        """
-        判断文本是否像表格（包含多行 | 符号）
-        """
         lines = [line for line in text.splitlines() if line.strip()]
         if len(lines) < 2:
             return False
@@ -247,9 +276,6 @@ class RetrievalService:
 
     @staticmethod
     def _looks_like_code_or_command(text: str) -> bool:
-        """
-        判断文本是否像代码或命令（包含 ```、docker run 等特征）
-        """
         code_signals = [
             "```",
             "docker run",
@@ -264,15 +290,6 @@ class RetrievalService:
 
     @staticmethod
     def build_context(merged_context_units: list[dict]) -> str:
-        """
-        将上下文单元列表格式化为 LLM 可读的文本
-        
-        Args:
-            merged_context_units: 上下文单元列表
-            
-        Returns:
-            格式化后的上下文字符串
-        """
         context_parts = []
 
         for i, unit in enumerate(merged_context_units, start=1):

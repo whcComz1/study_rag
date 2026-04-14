@@ -18,6 +18,7 @@ class EmbeddingService:
     向量化服务类
     负责将文本转换为固定维度的向量表示，用于相似度检索
     """
+    #  这个类的  初始化方法
     def __init__(self) -> None:
         # 加载预训练的 embedding 模型（BAAI/bge-m3）
         self.model = SentenceTransformer(
@@ -29,7 +30,7 @@ class EmbeddingService:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """
         批量将文本列表转换为向量
-        
+
         Args:
             texts: 待转换的文本列表
             

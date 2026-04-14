@@ -22,7 +22,7 @@ class RAGState(TypedDict, total=False):
     """
     question: str  # 用户问题
     query_vector: list[float]  # 问题的向量表示
-    retrieved_hits: list[dict[str, Any]]  # 检索到的向量匹配结果
+    retrieved_hits: list[dict[str, Any]]  # 检索到的向量匹配结果 表示字典的key是str，val可以是任何类型
     chunk_map: dict[int, dict[str, Any]]  # 从 PostgreSQL 获取的完整文本块
     context: str  # 拼接后的上下文
     answer: str  # LLM 生成的答案
