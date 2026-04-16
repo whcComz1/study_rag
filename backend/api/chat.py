@@ -41,4 +41,5 @@ def ask_question(req: AskRequest):
         context=result.get("context", ""),
         answer=result.get("answer", ""),
         retrieved_hits=result.get("retrieved_hits", []),
+        retrieval_mode=result.get("retrieval_mode"),
     )

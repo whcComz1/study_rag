@@ -30,3 +30,5 @@ class RAGState(TypedDict, total=False):
 
     # 最终答案
     answer: str
+
+    retrieval_mode: str

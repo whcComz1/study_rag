@@ -16,7 +16,7 @@ from backend.parsers.parser_router import ParserRouter
 from backend.services.embedding_service import EmbeddingService
 from backend.services.milvus_service import MilvusService
 from backend.services.postgres_service import PostgresService
-from backend.services.bm25_service import BM25Service
+from backend.services.bm25_singleton import bm25_service
 
 
 class IngestService:
@@ -29,7 +29,6 @@ class IngestService:
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
         self.parser_router = ParserRouter()
-        self.bm25_service = BM25Service()
 
         self.chunker = MarkdownHierarchicalChunker(
             l2_max_size=1200,
@@ -57,8 +56,6 @@ class IngestService:
 
         self.postgres_service.update_milvus_chunk_ids(mappings)
 
-        # 补录完成后刷新 BM25 索引
-        self.bm25_service.refresh_index()
 
         return len(rows)
 
@@ -189,8 +186,9 @@ class IngestService:
             leaf_chunk_count=leaf_chunk_count,
         )
 
-        # 8. 刷新 BM25 索引
-        self.bm25_service.refresh_index()
+        # 8. 增量更新 BM25（只加新文档）
+        if leaf_rows:
+            bm25_service.add_documents(leaf_rows)
 
         return doc_id, leaf_chunk_count
 

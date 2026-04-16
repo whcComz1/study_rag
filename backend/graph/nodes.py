@@ -31,7 +31,7 @@ def retrieve_chunks_node(state: RAGState) -> RAGState:
     """
     current_question = state["current_question"]
 
-    hits, merged_context_units = retrieval_service.retrieve(
+    hits, merged_context_units, retrieval_mode = retrieval_service.retrieve(
         question=current_question,
         top_k=TOP_K,
     )
@@ -41,6 +41,7 @@ def retrieve_chunks_node(state: RAGState) -> RAGState:
         "chunk_map": {
             "merged_context_units": merged_context_units
         },
+        "retrieval_mode": retrieval_mode,
     }
 
 

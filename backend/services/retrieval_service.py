@@ -12,7 +12,7 @@ from backend.config import TOP_K
 from backend.services.embedding_service import EmbeddingService
 from backend.services.milvus_service import MilvusService
 from backend.services.postgres_service import PostgresService
-from backend.services.bm25_service import BM25Service
+from backend.services.bm25_singleton import bm25_service
 
 
 class RetrievalService:
@@ -21,55 +21,105 @@ class RetrievalService:
         self.embedding_service = EmbeddingService()
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
-        self.bm25_service = BM25Service()
+
     # 整个 RAG 的入口函数
     def retrieve(
             self,
             question: str,
             top_k: int = TOP_K,
-    ) -> tuple[list[dict], list[dict]]:
-        """
-        检索流程：
-        1. Dense 检索
-        2. BM25 检索
-        3. RRF 融合
-        4. reranker 精排
-        5. 回父块
-        6. 去重压缩
-        """
-        dense_hits = self._dense_search(question, top_k=top_k)
-        sparse_hits = self._bm25_search(question, top_k=top_k)
+    ) -> tuple[list[dict], list[dict], str]:
 
-        # 先召回更多候选给 reranker
-        fused_hits = self._fuse_dense_bm25_rrf(
-            dense_hits=dense_hits,
-            sparse_hits=sparse_hits,
-            top_k=max(top_k * 3, 10),
-            rrf_k=60,
-        )
+        dense_hits = []
+        sparse_hits = []
+        candidates = []
+        retrieval_mode = "empty"
 
-        # reranker 精排，保留最终 top_k
-        reranked_hits = self.reranker_service.rerank(
-            query=question,
-            candidates=fused_hits,
-            top_k=top_k,
-        )
+        # ========================
+        # 1. Dense 检索
+        # ========================
+        try:
+            dense_hits = self._dense_search(question, top_k=top_k)
+        except Exception as e:
+            print(f"[WARN] Dense search failed: {e}")
+            dense_hits = []
 
-        # 明确标记：retrieved_hits 返回顺序就是 reranker 后顺序
+        # ========================
+        # 2. BM25 检索
+        # ========================
+        try:
+            sparse_hits = self._bm25_search(question, top_k=top_k)
+        except Exception as e:
+            print(f"[WARN] BM25 search failed: {e}")
+            sparse_hits = []
+
+        # ========================
+        # 3. 决定召回路径
+        # ========================
+        if dense_hits and sparse_hits:
+            candidates = self._fuse_dense_bm25_rrf(
+                dense_hits=dense_hits,
+                sparse_hits=sparse_hits,
+                top_k=max(top_k * 3, 10),
+                rrf_k=60,
+            )
+            retrieval_mode = "hybrid"
+
+        elif dense_hits:
+            candidates = dense_hits[:max(top_k * 3, 10)]
+            retrieval_mode = "dense_only"
+
+        elif sparse_hits:
+            candidates = sparse_hits[:max(top_k * 3, 10)]
+            retrieval_mode = "bm25_only"
+
+        else:
+            print("[WARN] No retrieval results (dense + bm25 both empty)")
+            return [], [], "empty"
+
+        # ========================
+        # 4. reranker 精排（可降级）
+        # ========================
+        try:
+            reranked_hits = self.reranker_service.rerank(
+                query=question,
+                candidates=candidates,
+                top_k=top_k,
+            )
+        except Exception as e:
+            print(f"[WARN] Reranker failed: {e}")
+            reranked_hits = candidates[:top_k]
+
+            if retrieval_mode == "hybrid":
+                retrieval_mode = "hybrid_no_rerank"
+            elif retrieval_mode == "dense_only":
+                retrieval_mode = "dense_no_rerank"
+            elif retrieval_mode == "bm25_only":
+                retrieval_mode = "bm25_no_rerank"
+
+        # ========================
+        # 5. 标记最终排序
+        # ========================
         for idx, hit in enumerate(reranked_hits, start=1):
             hit["final_rank"] = idx
-            hit["final_rank_source"] = "reranker"
+            hit["final_rank_source"] = (
+                "reranker" if "no_rerank" not in retrieval_mode else "fallback"
+            )
 
+        # ========================
+        # 6. 回表 + 上下文构建
+        # ========================
         pg_chunk_ids = [hit["pg_chunk_id"] for hit in reranked_hits]
+
         leaf_rows = self.postgres_service.fetch_chunks_with_parents_by_ids(pg_chunk_ids)
 
         merged_context_units = self._merge_to_parent_context(reranked_hits, leaf_rows)
+
         deduped_context_units = self._deduplicate_and_rank_context_units(
             question=question,
             context_units=merged_context_units,
         )
 
-        return reranked_hits, deduped_context_units
+        return reranked_hits, deduped_context_units, retrieval_mode
 
     def _dense_search(self, question: str, top_k: int) -> list[dict]:
         query_vector = self.embedding_service.embed_query(question)
@@ -79,7 +129,7 @@ class RetrievalService:
         return hits
 
     def _bm25_search(self, question: str, top_k: int) -> list[dict]:
-        return self.bm25_service.search(question, top_k=top_k)
+        return bm25_service.search(question, top_k=top_k)
 
     def _fuse_dense_bm25_rrf(
             self,

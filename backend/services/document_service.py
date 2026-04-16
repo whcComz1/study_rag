@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from backend.services.postgres_service import PostgresService
 from backend.services.milvus_service import MilvusService
-from backend.services.bm25_service import BM25Service
+from backend.services.bm25_singleton import bm25_service
 
 
 class DocumentService:
     def __init__(self) -> None:
         self.postgres_service = PostgresService()
         self.milvus_service = MilvusService()
-        self.bm25_service = BM25Service()
 
     def list_documents(self) -> list[dict]:
         return self.postgres_service.list_documents()
@@ -66,7 +65,8 @@ class DocumentService:
 
         # 3. 最后刷新 BM25 索引
         if deleted_document:
-            self.bm25_service.refresh_index()
+            print("[BM25] Trigger refresh_index after delete")
+            bm25_service.refresh_index()
 
         return {
             "success": deleted_document,

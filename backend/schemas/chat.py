@@ -15,3 +15,4 @@ class AskResponse(BaseModel):
     context: str
     answer: str
     retrieved_hits: list[dict[str, Any]]
+    retrieval_mode: str | None = None
