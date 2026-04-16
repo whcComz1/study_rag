@@ -22,7 +22,7 @@ class RetrievalService:
         self.milvus_service = MilvusService()
         self.postgres_service = PostgresService()
         self.bm25_service = BM25Service()
-
+    # 整个 RAG 的入口函数
     def retrieve(
             self,
             question: str,
@@ -75,7 +75,7 @@ class RetrievalService:
         query_vector = self.embedding_service.embed_query(question)
         hits = self.milvus_service.search(query_vector=query_vector, top_k=top_k)
         for hit in hits:
-            hit["source"] = "dense"
+            hit["source"] = "dense"  # 给结果打标签
         return hits
 
     def _bm25_search(self, question: str, top_k: int) -> list[dict]:
@@ -159,76 +159,81 @@ class RetrievalService:
 
         return fused_hits[:top_k]
 
-    # rrf中用不到
-    # @staticmethod
-    # def _normalize_scores(hits: list[dict]) -> list[dict]:
-    #     """
-    #     Min-Max 归一化到 [0, 1]
-    #     """
-    #     if not hits:
-    #         return []
-    #
-    #     scores = [float(hit["score"]) for hit in hits]
-    #     min_score = min(scores)
-    #     max_score = max(scores)
-    #
-    #     normalized = []
-    #     for hit in hits:
-    #         score = float(hit["score"])
-    #         if max_score == min_score:
-    #             norm_score = 1.0
-    #         else:
-    #             norm_score = (score - min_score) / (max_score - min_score)
-    #
-    #         item = dict(hit)
-    #         item["norm_score"] = norm_score
-    #         normalized.append(item)
-    #
-    #     return normalized
-
     def _merge_to_parent_context(self, hits: list[dict], leaf_rows: list[dict]) -> list[dict]:
-        hit_map = {hit["pg_chunk_id"]: hit for hit in hits}
-        merged = {}
+        """
+        将叶子块命中结果映射为最终上下文单元。
+
+        重构后的策略：
+        - 不再“无脑 parent 优先”
+        - 在 self / parent / grandparent 之间择优
+        - 优先保留真正有信息量的块
+        """
+        hit_map = {int(hit["pg_chunk_id"]): hit for hit in hits}
+        merged: dict[int, dict[str, Any]] = {}
 
         for row in leaf_rows:
-            leaf_id = row["chunk_id"]
+            leaf_id = int(row["chunk_id"])
             hit = hit_map.get(leaf_id)
             if not hit:
                 continue
 
-            if row.get("parent_id"):
-                chosen_id = int(row["parent_id"])
-                chosen_level = int(row["parent_level"])
-                chosen_text = row["parent_text"]
-                chosen_section = row["parent_section_title"]
-                relation = "parent"
-            elif row.get("grandparent_id"):
-                chosen_id = int(row["grandparent_id"])
-                chosen_level = int(row["grandparent_level"])
-                chosen_text = row["grandparent_text"]
-                chosen_section = row["grandparent_section_title"]
-                relation = "grandparent"
-            else:
-                chosen_id = int(row["chunk_id"])
-                chosen_level = int(row["level"])
-                chosen_text = row["text"]
-                chosen_section = row["section_title"]
-                relation = "self"
+            candidates = []
+
+            # 1. self 候选
+            self_text = row.get("text") or ""
+            self_section = row.get("section_title") or ""
+            candidates.append({
+                "context_chunk_id": int(row["chunk_id"]),
+                "level": int(row["level"]),
+                "text": self_text,
+                "section_title": self_section,
+                "relation": "self",
+            })
+
+            # 2. parent 候选
+            if row.get("parent_id") is not None:
+                candidates.append({
+                    "context_chunk_id": int(row["parent_id"]),
+                    "level": int(row["parent_level"]),
+                    "text": row.get("parent_text") or "",
+                    "section_title": row.get("parent_section_title") or "",
+                    "relation": "parent",
+                })
+
+            # 3. grandparent 候选
+            if row.get("grandparent_id") is not None:
+                candidates.append({
+                    "context_chunk_id": int(row["grandparent_id"]),
+                    "level": int(row["grandparent_level"]),
+                    "text": row.get("grandparent_text") or "",
+                    "section_title": row.get("grandparent_section_title") or "",
+                    "relation": "grandparent",
+                })
+
+            # 4. 选出最适合做 context 的候选
+            chosen = max(
+                candidates,
+                key=lambda x: self._context_candidate_quality(x["text"], x["section_title"], x["relation"])
+            )
+
+            chosen_id = int(chosen["context_chunk_id"])
 
             if chosen_id not in merged:
                 merged[chosen_id] = {
                     "context_chunk_id": chosen_id,
-                    "level": chosen_level,
-                    "text": chosen_text or "",
-                    "section_title": chosen_section or "",
+                    "level": int(chosen["level"]),
+                    "text": chosen["text"] or "",
+                    "section_title": chosen["section_title"] or "",
                     "filename": row["filename"],
                     "title": row["title"],
                     "category": row["category"],
                     "page_no": row["page_no"],
-                    "relation": relation,
+                    "relation": chosen["relation"],
                     "matched_leaf_ids": [leaf_id],
                     "scores": [float(hit["score"])],
                     "best_score": float(hit["score"]),
+                    "best_final_rank": int(hit.get("final_rank", 9999)),
+                    "best_reranker_score": float(hit.get("reranker_score", 0.0)),
                 }
             else:
                 merged[chosen_id]["matched_leaf_ids"].append(leaf_id)
@@ -237,65 +242,177 @@ class RetrievalService:
                     merged[chosen_id]["best_score"],
                     float(hit["score"]),
                 )
+                merged[chosen_id]["best_final_rank"] = min(
+                    merged[chosen_id]["best_final_rank"],
+                    int(hit.get("final_rank", 9999)),
+                )
+                merged[chosen_id]["best_reranker_score"] = max(
+                    merged[chosen_id]["best_reranker_score"],
+                    float(hit.get("reranker_score", 0.0)),
+                )
+
+            # 把命中的排序信息保留下来，方便调试
+            if "hit_details" not in merged[chosen_id]:
+                merged[chosen_id]["hit_details"] = []
+
+            merged[chosen_id]["hit_details"].append({
+                "leaf_id": leaf_id,
+                "final_rank": hit.get("final_rank"),
+                "reranker_score": hit.get("reranker_score"),
+                "rrf_rank": hit.get("rrf_rank"),
+            })
 
         merged_list = list(merged.values())
-        merged_list.sort(key=lambda x: x["best_score"], reverse=True)
+
+        # 优先按 reranker 后最终顺序排序，再看 reranker score，再看 best_score
+        merged_list.sort(
+            key=lambda x: (
+                x["best_final_rank"],
+                -x["best_reranker_score"],
+                -x["best_score"],
+            )
+        )
         return merged_list
+    """
+    question: 问题
+    context_units: 合并完的父块
+    返回：
+        去重并重排序后的父块
+    """
 
     def _deduplicate_and_rank_context_units(self, question: str, context_units: list[dict]) -> list[dict]:
+        """
+        去重 + 轻量排序 + 长度预算控制
+
+        重构后策略：
+        - 用 context_chunk_id 去重，不再靠 filename::section_title
+        - 以 reranker 后顺序为主，结构质量分为辅
+        - 最多保留 3 个 context units
+        - 控制总长度，避免 context 膨胀
+        """
         if not context_units:
             return []
 
-        best_by_section: dict[str, dict] = {}
+        best_by_context_id: dict[str, dict] = {}
 
         for unit in context_units:
             score = self._score_context_unit(question, unit)
             unit["rerank_score"] = score
 
-            section_key = f"{unit['filename']}::{unit['section_title']}"
-            if section_key not in best_by_section:
-                best_by_section[section_key] = unit
+            context_key = f"{unit['filename']}::{unit['context_chunk_id']}"
+            if context_key not in best_by_context_id:
+                best_by_context_id[context_key] = unit
             else:
-                if score > best_by_section[section_key]["rerank_score"]:
-                    best_by_section[section_key] = unit
+                if score > best_by_context_id[context_key]["rerank_score"]:
+                    best_by_context_id[context_key] = unit
 
-        deduped = list(best_by_section.values())
-        deduped.sort(key=lambda x: x["rerank_score"], reverse=True)
-        return deduped[:2]
+        deduped = list(best_by_context_id.values())
+
+        # 先按最终质量排序
+        deduped.sort(
+            key=lambda x: (
+                x.get("best_final_rank", 9999),
+                -x.get("best_reranker_score", 0.0),
+                -x["rerank_score"],
+            )
+        )
+
+        # 长度预算控制
+        selected = []
+        total_chars = 0
+        max_units = 3
+        max_total_chars = 3200
+
+        for unit in deduped:
+            text_len = len(unit.get("text", "") or "")
+            if len(selected) >= max_units:
+                break
+            if selected and total_chars + text_len > max_total_chars:
+                continue
+
+            selected.append(unit)
+            total_chars += text_len
+
+        return selected
 
     def _score_context_unit(self, question: str, unit: dict) -> float:
-        text = unit["text"] or ""
-        base_score = float(unit["best_score"])
+        """
+        对 context unit 做轻量评分。
+
+        注意：
+        - 不再使用 definition_patterns
+        - 不再用特定领域词表
+        - 只依赖通用结构信号 + 已有排序信号
+        """
+        text = (unit.get("text") or "").strip()
+
+        base_score = float(unit.get("best_score", 0.0))
+        reranker_score = float(unit.get("best_reranker_score", 0.0))
+        final_rank = int(unit.get("best_final_rank", 9999))
+        matched_leaf_count = len(unit.get("matched_leaf_ids", []))
+
         bonus = 0.0
 
-        definition_patterns = [
-            r"是什么",
-            r"是一个",
-            r"是指",
-            r"用于",
-            r"本质",
-            r"作用",
-            r"概念",
-        ]
-        if any(re.search(p, text) for p in definition_patterns):
+        # 1. reranker 后顺序优先
+        if final_rank == 1:
+            bonus += 0.12
+        elif final_rank == 2:
             bonus += 0.08
+        elif final_rank == 3:
+            bonus += 0.04
 
-        if text.strip().startswith("#"):
-            bonus += 0.05
+        # 2. reranker 分数轻量加成
+        bonus += min(reranker_score * 0.08, 0.10)
 
-        if self._looks_like_table(text):
+        # 3. 多个叶子共同支持，轻量加成
+        bonus += min(matched_leaf_count * 0.01, 0.03)
+
+        # 4. 过短文本惩罚（通常是标题块）
+        text_len = len(text)
+        if text_len < 30:
+            bonus -= 0.25
+        elif text_len < 80:
             bonus -= 0.10
+        elif text_len > 150:
+            bonus += 0.03
 
-        if self._looks_like_code_or_command(text):
+        # 5. 纯标题块惩罚
+        if self._looks_like_heading_only(text):
+            bonus -= 0.30
+
+        # 6. 表格 / 代码块轻量惩罚
+        if self._looks_like_table(text):
             bonus -= 0.08
 
-        for kw in self._extract_keywords(question):
-            if kw and kw in text:
-                bonus += 0.03
-
-        bonus += min(len(unit["matched_leaf_ids"]) * 0.01, 0.03)
+        if self._looks_like_code_or_command(text):
+            bonus -= 0.06
 
         return base_score + bonus
+
+    @staticmethod
+    def _looks_like_heading_only(text: str) -> bool:
+        """
+        判断是否像“只有标题，没有正文”的块
+        """
+        text = (text or "").strip()
+        if not text:
+            return True
+
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return True
+
+        # 只有 1 行且是 markdown 标题
+        if len(lines) == 1 and lines[0].startswith("#"):
+            return True
+
+        # 总体太短，并且第一行像标题
+        if len(text) < 25 and lines[0].startswith("#"):
+            return True
+
+        return False
+
+
 
     @staticmethod
     def _extract_keywords(question: str) -> list[str]:
@@ -312,17 +429,31 @@ class RetrievalService:
 
     @staticmethod
     def _looks_like_code_or_command(text: str) -> bool:
-        code_signals = [
-            "```",
-            "docker run",
-            "docker volume",
-            "docker network",
-            "shell",
-            "bash",
-            "powershell",
-        ]
-        lowered = text.lower()
-        return any(sig.lower() in lowered for sig in code_signals)
+        """
+        通用代码/命令块判断，不依赖 конкрет领域词
+        """
+        text = (text or "").strip()
+        if not text:
+            return False
+
+        # fenced code block
+        if "```" in text:
+            return True
+
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return False
+
+        code_like_count = 0
+        for line in lines[:12]:
+            if any(sig in line for sig in ["{", "}", ";", "()", "import ", "class ", "def ", "public ", "private "]):
+                code_like_count += 1
+
+        # 代码特征行比例较高
+        if code_like_count >= max(2, len(lines[:12]) // 3):
+            return True
+
+        return False
 
     @staticmethod
     def build_context(merged_context_units: list[dict]) -> str:
@@ -330,18 +461,70 @@ class RetrievalService:
 
         for i, unit in enumerate(merged_context_units, start=1):
             block = f"""[参考资料 {i}]
-文件名: {unit['filename']}
-标题: {unit['title']}
-分类: {unit['category']}
-章节: {unit['section_title']}
-页码: {unit['page_no']}
-上下文层级: L{unit['level']}
-命中方式: {unit['relation']}
-匹配叶子块: {unit['matched_leaf_ids']}
-最佳相似度分数: {unit['best_score']:.6f}
-重排序分数: {unit.get('rerank_score', unit['best_score']):.6f}
-内容:
-{unit['text']}"""
+    文件名: {unit['filename']}
+    标题: {unit['title']}
+    分类: {unit['category']}
+    章节: {unit['section_title']}
+    页码: {unit['page_no']}
+    上下文层级: L{unit['level']}
+    命中方式: {unit['relation']}
+    匹配叶子块: {unit['matched_leaf_ids']}
+    最佳相似度分数: {unit['best_score']:.6f}
+    上下文选择分数: {unit.get('rerank_score', unit['best_score']):.6f}
+    最终命中排序: {unit.get('best_final_rank', 'N/A')}
+    内容:
+    {unit['text']}"""
             context_parts.append(block)
 
         return "\n\n".join(context_parts)
+
+    def _context_candidate_quality(self, text: str, section_title: str, relation: str) -> float:
+        """
+        给 self / parent / grandparent 三种候选块打一个轻量“结构质量分”。
+
+        注意：
+        - 这里只做结构判断，不做强语义硬编码
+        - 目标是避免“完整叶子块被空标题父块覆盖”
+        """
+        text = (text or "").strip()
+        section_title = (section_title or "").strip()
+
+        score = 0.0
+
+        length = len(text)
+
+        # 太短通常是纯标题或空块
+        if length >= 120:
+            score += 1.0
+        elif length >= 40:
+            score += 0.5
+        else:
+            score -= 0.8
+
+        # 如果正文和标题几乎一样，说明很可能只是标题块
+        if text and section_title:
+            normalized_text = text.replace("#", "").replace("*", "").strip()
+            normalized_section = section_title.replace("#", "").replace("*", "").strip()
+            if normalized_text == normalized_section or normalized_text.endswith(normalized_section):
+                score -= 0.8
+
+        # 纯标题块惩罚
+        if self._looks_like_heading_only(text):
+            score -= 1.0
+
+        # 纯表格 / 纯代码块轻微惩罚
+        if self._looks_like_table(text):
+            score -= 0.3
+
+        if self._looks_like_code_or_command(text):
+            score -= 0.25
+
+        # parent / grandparent 不再天然加分，只做很弱偏好
+        if relation == "self":
+            score += 0.15
+        elif relation == "parent":
+            score += 0.05
+        elif relation == "grandparent":
+            score -= 0.05
+
+        return score

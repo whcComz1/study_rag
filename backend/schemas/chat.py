@@ -1,15 +1,17 @@
-from __future__ import annotations
-
 from pydantic import BaseModel
 from typing import Any
 
 
-class ChatRequest(BaseModel):
+class AskRequest(BaseModel):
     question: str
 
 
-class ChatResponse(BaseModel):
+class AskResponse(BaseModel):
     question: str
+    current_question: str | None = None
+    rewritten_question: str | None = None
+    rewrite_count: int = 0
+    grade_decision: str | None = None
     context: str
     answer: str
     retrieved_hits: list[dict[str, Any]]

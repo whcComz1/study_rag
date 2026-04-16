@@ -8,14 +8,13 @@ from fastapi import APIRouter, HTTPException
 
 # 导入自己写的 RAG 智能工作流（用来生成答案）
 from backend.graph.rag_graph import rag_graph
-
-from backend.schemas.chat import ChatRequest, ChatResponse  # 请求/响应数据模型
+from backend.schemas.chat import AskResponse, AskRequest
 
 router = APIRouter()
 
 
-@router.post("/ask", response_model=ChatResponse)
-def ask_question(req: ChatRequest):
+@router.post("/ask", response_model=AskResponse)
+def ask_question(req: AskRequest):
     """
     问答接口：接收用户问题，返回 RAG 生成的答案
     
@@ -33,9 +32,13 @@ def ask_question(req: ChatRequest):
     # 调用 LangGraph 工作流执行完整的 RAG 流程
     result = rag_graph.invoke({"question": question})
 
-    return ChatResponse(
+    return AskResponse(
         question=question,
-        context=result.get("context", ""),  # 检索到的参考资料
-        answer=result.get("answer", ""),  # LLM 生成的答案
-        retrieved_hits=result.get("retrieved_hits", []),  # 向量检索结果
+        current_question=result.get("current_question"),
+        rewritten_question=result.get("rewritten_question"),
+        rewrite_count=result.get("rewrite_count", 0),
+        grade_decision=result.get("grade_decision"),
+        context=result.get("context", ""),
+        answer=result.get("answer", ""),
+        retrieved_hits=result.get("retrieved_hits", []),
     )

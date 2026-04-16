@@ -31,7 +31,7 @@ os.environ["SENTENCE_TRANSFORMERS_HOME"] = SENTENCE_TRANSFORMERS_HOME
 # ================================
 API_KEY = os.getenv("API_KEY")  # API 密钥
 BASE_URL = os.getenv("BASE_URL")  # API 基础 URL
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen-plus")  # 模型名称，默认 qwen-plus
+LLM_MODEL = os.getenv("MODEL_ID")  # 模型名称
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))  # 温度参数
 
 # ================================

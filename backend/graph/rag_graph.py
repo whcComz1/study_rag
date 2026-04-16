@@ -1,34 +1,47 @@
-"""
-LangGraph RAG 工作流编排
-定义问答流程的节点和边，构建完整的 RAG 图
-"""
 from __future__ import annotations
 
 from langgraph.graph import StateGraph, START, END
 
-from backend.graph.state import RAGState  # 工作流状态定义
+from backend.graph.state import RAGState
 from backend.graph.nodes import (
-    embed_query_node,        # 节点1：问题向量化
-    retrieve_chunks_node,    # 节点2：向量检索
-    build_context_node,      # 节点3：构建上下文
-    generate_answer_node,    # 节点4：生成答案
+    initialize_query_node,
+    retrieve_chunks_node,
+    build_context_node,
+    grade_retrieval_node,
+    rewrite_question_node,
+    generate_answer_node,
+    should_rewrite_after_grade,
 )
 
-# 创建状态图构建器
-graph_builder = StateGraph(RAGState)
 
-# 添加四个处理节点
-graph_builder.add_node("embed_query", embed_query_node)      # 将问题转为向量
-graph_builder.add_node("retrieve_chunks", retrieve_chunks_node)  # 检索相似向量
-graph_builder.add_node("build_context", build_context_node)      # 构建检索上下文
-graph_builder.add_node("generate_answer", generate_answer_node)  # 生成最终答案
+def build_rag_graph():
+    graph = StateGraph(RAGState)
 
-# 定义节点之间的执行顺序（线性流程）
-graph_builder.add_edge(START, "embed_query")                    # 开始 → 向量化
-graph_builder.add_edge("embed_query", "retrieve_chunks")        # 向量化 → 检索
-graph_builder.add_edge("retrieve_chunks", "build_context")      # 检索 → 构建上下文
-graph_builder.add_edge("build_context", "generate_answer")      # 构建上下文 → 生成答案
-graph_builder.add_edge("generate_answer", END)                  # 生成答案 → 结束
+    graph.add_node("initialize_query", initialize_query_node)
+    graph.add_node("retrieve_chunks", retrieve_chunks_node)
+    graph.add_node("build_context", build_context_node)
+    graph.add_node("grade_retrieval", grade_retrieval_node)
+    graph.add_node("rewrite_question", rewrite_question_node)
+    graph.add_node("generate_answer", generate_answer_node)
 
-# 编译图，生成可执行的工作流
-rag_graph = graph_builder.compile()
+    graph.add_edge(START, "initialize_query")
+    graph.add_edge("initialize_query", "retrieve_chunks")
+    graph.add_edge("retrieve_chunks", "build_context")
+    graph.add_edge("build_context", "grade_retrieval")
+
+    graph.add_conditional_edges(
+        "grade_retrieval",
+        should_rewrite_after_grade,
+        {
+            "rewrite": "rewrite_question",
+            "answer": "generate_answer",
+        },
+    )
+
+    graph.add_edge("rewrite_question", "retrieve_chunks")
+    graph.add_edge("generate_answer", END)
+
+    return graph.compile()
+
+
+rag_graph = build_rag_graph()

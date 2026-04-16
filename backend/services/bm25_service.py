@@ -64,7 +64,7 @@ class BM25Service:
 
         if self._bm25 is None or not self._rows:
             return []
-
+        # 对用户问题中文分词
         tokenized_query = self._tokenize(query)
         if not tokenized_query:
             return []
