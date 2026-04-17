@@ -153,11 +153,12 @@ class IngestService:
         leaf_rows = self.postgres_service.fetch_leaf_chunks_by_doc_id(doc_id)
 
         if leaf_rows:
-            # 回表拿 documents 联表字段，供 Milvus metadata 使用
+            # 回表拿 documents 联表字段，供 Milvus metadata 和 BM25 metadata 使用
             leaf_chunk_ids = [row["chunk_id"] for row in leaf_rows]
             leaf_row_map = self.postgres_service.fetch_chunks_by_ids(leaf_chunk_ids)
             leaf_rows_for_milvus = list(leaf_row_map.values())
 
+            # 6.1 写入 Milvus
             embedding_dim = self.embedding_service.get_dimension()
             self.milvus_service.ensure_collection(embedding_dim=embedding_dim)
 
@@ -176,6 +177,9 @@ class IngestService:
 
             self.postgres_service.update_milvus_chunk_ids(milvus_mappings)
 
+            # 6.2 增量更新 BM25（使用带 documents 联表字段的完整 row）
+            bm25_service.add_documents(leaf_rows_for_milvus)
+
         # 7. 更新 documents 统计字段
         total_chunk_count = self.postgres_service.count_chunks_by_doc_id(doc_id)
         leaf_chunk_count = self.postgres_service.count_leaf_chunks_by_doc_id(doc_id)
@@ -186,9 +190,6 @@ class IngestService:
             leaf_chunk_count=leaf_chunk_count,
         )
 
-        # 8. 增量更新 BM25（只加新文档）
-        if leaf_rows:
-            bm25_service.add_documents(leaf_rows)
 
         return doc_id, leaf_chunk_count
 

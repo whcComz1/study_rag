@@ -27,19 +27,47 @@ def initialize_query_node(state: RAGState) -> RAGState:
 
 def retrieve_chunks_node(state: RAGState) -> RAGState:
     """
-    当前问题检索
+    当前问题检索（支持单 query + 多 query）
     """
+    expanded_questions = state.get("expanded_questions")
     current_question = state["current_question"]
 
-    hits, merged_context_units, retrieval_mode = retrieval_service.retrieve(
-        question=current_question,
-        top_k=TOP_K,
-    )
+    all_hits = []
+    all_units = []
+    retrieval_mode = None
+
+    # 多 query 检索
+    if expanded_questions:
+        for q in expanded_questions:
+            hits, units, mode = retrieval_service.retrieve(
+                question=q,
+                top_k=TOP_K,
+            )
+            all_hits.extend(hits)
+            all_units.extend(units)
+            retrieval_mode = mode
+    else:
+        hits, units, retrieval_mode = retrieval_service.retrieve(
+            question=current_question,
+            top_k=TOP_K,
+        )
+        all_hits = hits
+        all_units = units
+
+    # 去重
+    seen = set()
+    dedup_hits = []
+    for h in all_hits:
+        key = (h.get("doc_id"), h.get("chunk_index"))
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup_hits.append(h)
 
     return {
-        "retrieved_hits": hits,
+        "retrieved_hits": dedup_hits,
         "chunk_map": {
-            "merged_context_units": merged_context_units
+            "merged_context_units": all_units
         },
         "retrieval_mode": retrieval_mode,
     }
@@ -73,18 +101,41 @@ def grade_retrieval_node(state: RAGState) -> RAGState:
 
 def rewrite_question_node(state: RAGState) -> RAGState:
     """
-    当前检索结果不够好时，对问题进行改写
+    当前检索结果不够好时，对问题进行多查询扩展（Multi-Query）
     """
     original_question = state["question"]
     rewrite_count = int(state.get("rewrite_count", 0))
 
-    rewritten = rewrite_service.rewrite(original_question)
+    queries = rewrite_service.multi_query_rewrite(original_question)
 
     return {
-        "rewritten_question": rewritten,
-        "current_question": rewritten,
+        "rewritten_question": "\n".join(queries),
+        "current_question": original_question,   # 仍然保持字符串
+        "expanded_questions": queries,           # 多查询单独存
         "rewrite_count": rewrite_count + 1,
     }
+
+
+def multi_query_rewrite(self, question: str) -> list[str]:
+    """
+    生成多个查询（Multi-Query）
+    """
+    prompt = f"""
+为下面问题生成3个不同表达，用于检索：
+
+问题：{question}
+
+要求：
+- 保持语义一致
+- 使用不同关键词
+- 每行一个
+"""
+
+    response = self.llm.ask(prompt)
+
+    queries = [q.strip() for q in response.split("\n") if q.strip()]
+
+    return [question] + queries[:3]
 
 
 def generate_answer_node(state: RAGState) -> RAGState:

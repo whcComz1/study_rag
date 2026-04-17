@@ -9,6 +9,7 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     question: str
     current_question: str | None = None
+    expanded_questions: list[str] | None = None
     rewritten_question: str | None = None
     rewrite_count: int = 0
     grade_decision: str | None = None

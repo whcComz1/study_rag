@@ -35,6 +35,7 @@ def ask_question(req: AskRequest):
     return AskResponse(
         question=question,
         current_question=result.get("current_question"),
+        expanded_questions=result.get("expanded_questions"),
         rewritten_question=result.get("rewritten_question"),
         rewrite_count=result.get("rewrite_count", 0),
         grade_decision=result.get("grade_decision"),

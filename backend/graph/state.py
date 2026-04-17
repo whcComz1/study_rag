@@ -7,8 +7,11 @@ class RAGState(TypedDict, total=False):
     # 用户原始问题
     question: str
 
-    # 当前实际用于检索的问题
+    # 当前实际用于检索的问题（保持单个字符串）
     current_question: str
+
+    # 多查询扩展结果
+    expanded_questions: list[str]
 
     # 改写后的问题
     rewritten_question: str
@@ -31,4 +34,5 @@ class RAGState(TypedDict, total=False):
     # 最终答案
     answer: str
 
+    # 检索模式
     retrieval_mode: str
